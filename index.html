@@ -2189,6 +2189,7 @@ tr.action-保留 td { background:#fff5f5 !important; }
         <div class="setting-tab" onclick="switchSettingTab('dropdowns',this)">プルダウン設定</div>
         <div class="setting-tab" onclick="switchSettingTab('secretary',this)">📝 会議書記</div>
         <div class="setting-tab" onclick="switchSettingTab('mgmt',this)">📋 会議管理</div>
+        <div class="setting-tab" onclick="switchSettingTab('users',this)">👤 登録者</div>
       </div>
 
       <!-- 施設管理 -->
@@ -2249,6 +2250,38 @@ tr.action-保留 td { background:#fff5f5 !important; }
       </div>
 
       <!-- 会議管理タブ -->
+      <!-- v70：登録者（メール許可制） -->
+      <div id="stab-users" class="stab-content" style="display:none;">
+        <div class="setting-section">
+          <div class="setting-header"><span>登録者（<span id="allowed-count">0</span>人）</span></div>
+          <div class="setting-body">
+            <p style="font-size:14px;color:var(--text2);line-height:1.7;margin:0 0 8px;">登録したアドレスの人だけがログインできます。一覧を変えられるのは管理者のアカウントだけです。</p>
+            <div class="section-title">1人ずつ追加</div>
+            <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;font-size:13px;color:var(--text2);">
+              <label>施設コード<br><input type="text" id="allowed-in-code" style="width:80px;"></label>
+              <label>病院名<br><input type="text" id="allowed-in-fac" style="width:180px;"></label>
+              <label>氏名<br><input type="text" id="allowed-in-name" style="width:130px;"></label>
+              <label style="flex:1;min-width:220px;">アドレス<br><input type="email" id="allowed-in-email" style="width:100%;box-sizing:border-box;" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+              <button class="btn btn-primary" onclick="addOneAllowedUser()">追加</button>
+            </div>
+            <details style="margin-bottom:14px;">
+            <summary style="cursor:pointer;font-size:14px;color:var(--text2);">エクセルからまとめて貼り付け（最初の登録用）</summary>
+            <p style="font-size:14px;color:var(--text2);line-height:1.7;margin:8px 0;">
+              エクセルの4列（<strong>施設名・氏名・アドレス・施設コード</strong> の順）を選んでコピーし、貼り付けてください。アドレスだけを1行に1つずつ貼ることもできます。
+            </p>
+            <textarea id="allowed-paste" rows="6" style="width:100%;box-sizing:border-box;font-size:14px;" oninput="_allowedParsed=null;document.getElementById('allowed-add-btn').disabled=true;document.getElementById('allowed-summary').textContent='';"></textarea>
+            <div style="margin:8px 0 14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button class="btn btn-secondary" onclick="checkAllowedPaste()">確認</button>
+              <button class="btn btn-primary" id="allowed-add-btn" disabled onclick="addAllowedUsers()">追加する</button>
+              <span id="allowed-summary" style="font-size:14px;color:var(--text2);white-space:pre-line;"></span>
+            </div>
+            </details>
+            <div class="section-title">登録済み一覧（施設コード順）</div>
+            <div id="allowed-list"></div>
+          </div>
+        </div>
+      </div>
+
       <div id="stab-mgmt" class="stab-content" style="display:none;">
         <div class="setting-section">
           <div class="setting-header">会議管理</div>
@@ -2508,6 +2541,14 @@ function _loadFromFirebase() {
     }
   }, err => {
     console.error('Firebaseデータ読み込みエラー:', err);
+    // v70：ルールで断られた＝登録者に登録されていない
+    if (/permission/i.test((err && (err.code || err.message)) || '')) {
+      const email = (auth.currentUser && auth.currentUser.email) || '';
+      auth.signOut();
+      document.getElementById('login-error').textContent =
+        `このアカウント（${email}）は登録されていません。施設の担当者に連絡してください。`;
+      return;
+    }
     _fbReady = true;  // エラー時もローカルで動作継続
     if (!_appInitialized) {
       _appInitialized = true;
@@ -2534,6 +2575,8 @@ function _onRemoteUpdate() {
   const summaryView = document.getElementById('view-summary');
   if (summaryView && summaryView.classList.contains('active')) renderSummary();
   if (typeof buildNav === 'function') buildNav();
+  const usersTab = document.getElementById('stab-users');
+  if (usersTab && usersTab.style.display === 'block') renderAllowedUsers();  // v70
 }
 
 // ===== 設定読み込み =====
@@ -3514,6 +3557,122 @@ function switchSettingTab(id, el) {
   document.querySelectorAll('.setting-tab').forEach(t=>t.classList.remove('active'));
   document.getElementById(`stab-${id}`).style.display = 'block';
   el.classList.add('active');
+  if (id === 'users') renderAllowedUsers();
+}
+
+// --- 登録者（v70〜）---
+// ログインの可否は Firebase のルールが hkk/allowedEmails/<キー> を見て決める。
+// hkk/allowedInfo/<キー> は一覧に表示するためだけの情報（施設コード・施設名・氏名）。
+// キーはアドレスを小文字にして「.」を「,」に置き換えたもの（ルール側と同じ作り方）。
+let _allowedParsed = null;
+function _allowedKey(email) { return email.split('.').join(','); }
+function _isEmail(e) { return /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(e); }
+
+function parseAllowedPaste(text) {
+  const rows = {}, bad = [];
+  String(text || '').split(/\r?\n/).forEach(line => {
+    if (!line.trim()) return;
+    const cells = line.split('\t').map(c => c.trim());
+    if (cells.length >= 3 && cells[2].includes('@')) {
+      // エクセルの4列：施設名・氏名・アドレス・施設コード
+      const email = cells[2].toLowerCase();
+      if (_isEmail(email)) rows[email] = { code: cells[3] || '', fac: cells[0] || '', name: cells[1] || '' };
+      else bad.push(line.trim());
+      return;
+    }
+    // アドレスだけ（カンマ・空白区切りも可）。@ のない行は見出しとして読み飛ばす
+    line.split(/[\s,、，]+/).filter(t => t.includes('@')).forEach(t => {
+      const email = t.toLowerCase();
+      if (_isEmail(email)) { if (!rows[email]) rows[email] = { code: '', fac: '', name: '' }; }
+      else bad.push(t);
+    });
+  });
+  return { rows, bad };
+}
+
+function checkAllowedPaste() {
+  const p = parseAllowedPaste(document.getElementById('allowed-paste').value);
+  // 記入例の行は登録しない
+  delete p.rows['hokkai.taro@gmail.com'];
+  const reg = S.get('allowedEmails', {}) || {};
+  const emails = Object.keys(p.rows);
+  const already = emails.filter(e => reg[_allowedKey(e)] === true).length;
+  let msg = `新しく${emails.length - already}件・登録済み${already}件（施設名などを上書き）・形が正しくない${p.bad.length}件`;
+  if (p.bad.length) msg += '\n形が正しくない：' + p.bad.slice(0, 5).join(' ／ ') + (p.bad.length > 5 ? ' …' : '');
+  document.getElementById('allowed-summary').textContent = msg;
+  _allowedParsed = emails.length ? p.rows : null;
+  document.getElementById('allowed-add-btn').disabled = !_allowedParsed;
+}
+
+function _allowedWriteError(e) {
+  console.error('登録者の保存エラー:', e);
+  const denied = /permission/i.test((e && (e.code || e.message)) || '');
+  showToast(denied ? '管理者のアカウントでログインしたときだけ変更できます' : '保存できませんでした。通信を確認してください。', 'error');
+}
+
+function addOneAllowedUser() {
+  if (!_dbRoot) return;
+  const v = id => document.getElementById(id).value.trim();
+  const email = v('allowed-in-email').toLowerCase();
+  if (!_isEmail(email)) { showToast('アドレスの形が正しくありません', 'error'); return; }
+  const k = _allowedKey(email);
+  const info = { email, code: v('allowed-in-code'), fac: v('allowed-in-fac'), name: v('allowed-in-name') };
+  const was = (S.get('allowedEmails', {}) || {})[k] === true;
+  _dbRoot.update({ ['allowedEmails/' + k]: true, ['allowedInfo/' + k]: info }).then(() => {
+    showToast(was ? `${email} の情報を上書きしました` : `${email} を登録しました`, 'success');
+    ['allowed-in-code', 'allowed-in-fac', 'allowed-in-name', 'allowed-in-email'].forEach(id => document.getElementById(id).value = '');
+    renderAllowedUsers();
+  }).catch(_allowedWriteError);
+}
+
+function addAllowedUsers() {
+  if (!_allowedParsed || !_dbRoot) return;
+  const updates = {};
+  Object.entries(_allowedParsed).forEach(([email, info]) => {
+    const k = _allowedKey(email);
+    updates['allowedEmails/' + k] = true;
+    updates['allowedInfo/' + k] = { email, code: info.code, fac: info.fac, name: info.name };
+  });
+  const n = Object.keys(_allowedParsed).length;
+  // ほかのデータとまとめて送らない（管理者以外の保存に混ざると、その保存まで断られるため）
+  _dbRoot.update(updates).then(() => {
+    showToast(`${n}件を登録しました`, 'success');
+    document.getElementById('allowed-paste').value = '';
+    document.getElementById('allowed-summary').textContent = '';
+    _allowedParsed = null;
+    document.getElementById('allowed-add-btn').disabled = true;
+    renderAllowedUsers();
+  }).catch(_allowedWriteError);
+}
+
+function removeAllowedUser(k) {
+  const info = (S.get('allowedInfo', {}) || {})[k] || {};
+  const label = info.email || k.split(',').join('.');
+  if (!confirm(`${label}${info.name ? '（' + info.name + '）' : ''} を削除しますか？\nこの人はログインできなくなります。`)) return;
+  _dbRoot.update({ ['allowedEmails/' + k]: null, ['allowedInfo/' + k]: null })
+    .then(() => { showToast('削除しました', 'success'); renderAllowedUsers(); })
+    .catch(_allowedWriteError);
+}
+
+function renderAllowedUsers() {
+  const box = document.getElementById('allowed-list');
+  if (!box) return;
+  const reg = S.get('allowedEmails', {}) || {};
+  const infos = S.get('allowedInfo', {}) || {};
+  const rows = Object.keys(reg).filter(k => reg[k] === true).map(k => {
+    const i = infos[k] || {};
+    return { k, email: i.email || k.split(',').join('.'), code: i.code || '', fac: i.fac || '', name: i.name || '' };
+  });
+  rows.sort((a, b) => (a.code || '9999').localeCompare(b.code || '9999') || a.fac.localeCompare(b.fac) || a.email.localeCompare(b.email));
+  document.getElementById('allowed-count').textContent = rows.length;
+  box.innerHTML = rows.length ? rows.map(r => `
+    <div style="display:flex;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:14px;flex-wrap:wrap;">
+      <span style="min-width:44px;color:var(--text3);">${escapeHtml(r.code)}</span>
+      <span style="min-width:150px;">${escapeHtml(r.fac)}</span>
+      <span style="min-width:110px;">${escapeHtml(r.name)}</span>
+      <span style="flex:1;min-width:200px;word-break:break-all;">${escapeHtml(r.email)}</span>
+      <button class="btn btn-secondary" style="padding:2px 10px;font-size:13px;" onclick="removeAllowedUser('${escapeHtml(r.k)}')">削除</button>
+    </div>`).join('') : '<p style="font-size:14px;color:var(--text3);">まだ登録されていません。</p>';
 }
 // --- 会議書記の順番（v67〜）---
 // 順番は施設一覧から自動生成し、保存済みの並びを重ねる。
