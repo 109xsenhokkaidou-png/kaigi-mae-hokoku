@@ -2385,13 +2385,13 @@ function initFacilityColors() {
 
 // ===== Firebase 初期化 =====
 const firebaseConfig = {
-  apiKey: "AIzaSyCOQbcq8KWcQQlrNZitOBoGDsqZLerq6Ss",
-  authDomain: "kaigi-mae-hokoku.firebaseapp.com",
-  databaseURL: "https://kaigi-mae-hokoku-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "kaigi-mae-hokoku",
-  storageBucket: "kaigi-mae-hokoku.firebasestorage.app",
-  messagingSenderId: "1084805294593",
-  appId: "1:1084805294593:web:1fff58b79b7fe13c1f6e00"
+  apiKey: "AIzaSyCcLU_klIEnyaYUIl4T457nEKbC5LL7aKo",
+  authDomain: "hkd-kaigi-mae-hokoku.firebaseapp.com",
+  databaseURL: "https://hkd-kaigi-mae-hokoku-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "hkd-kaigi-mae-hokoku",
+  storageBucket: "hkd-kaigi-mae-hokoku.firebasestorage.app",
+  messagingSenderId: "948925842057",
+  appId: "1:948925842057:web:07c407da63e8e966bebc58"
 };
 firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
@@ -2532,6 +2532,10 @@ function _loadFromFirebase() {
       _cache[k] = v;
       try { localStorage.setItem('hkk_'+k, JSON.stringify(v)); } catch(e) {}
     }
+    // v71：登録者が0人になると項目ごと消えるので、控えからも消す（通常の保存を通らない項目だけが対象）
+    ['allowedEmails', 'allowedInfo'].forEach(k => {
+      if (!(k in data)) { delete _cache[k]; try { localStorage.removeItem('hkk_'+k); } catch(e) {} }
+    });
     _fbReady = true;
     if (!_appInitialized) {
       _appInitialized = true;
